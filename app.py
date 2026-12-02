@@ -132,6 +132,15 @@ def load_model_artifact():
     return models
 
 
+def classify_stress(prediction):
+    """예측된 스트레스 지수를 참고용 단계로 분류합니다."""
+    if prediction <= 3:
+        return "낮음"
+    if prediction <= 6:
+        return "보통"
+    return "높음"
+
+
 def main():
     """입력을 받아 적절한 저장 모델로 스트레스 지수를 예측합니다."""
     print("개인 스트레스 지수 예측을 시작합니다.")
@@ -157,6 +166,8 @@ def main():
         return 1
 
     print(f"\n예측된 개인 스트레스 지수: {prediction:.2f}")
+    print(f"스트레스 단계: {classify_stress(prediction)}")
+    print("※ 분류 기준은 참고용이며 의학적 진단 기준이 아닙니다.")
     return 0
 
 
