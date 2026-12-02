@@ -141,6 +141,42 @@ def classify_stress(prediction):
     return "높음"
 
 
+def build_lifestyle_advice(features, prediction):
+    """입력한 수면 및 활동 정보와 예측 결과를 바탕으로 조언을 만듭니다."""
+    advice = []
+
+    if features["Sleep Duration"] < 7:
+        advice.append("수면 시간을 조금씩 늘리고, 매일 비슷한 시간에 자고 일어나 보세요.")
+    elif features["Sleep Duration"] > 9:
+        advice.append("충분히 쉬면서 규칙적인 수면 시간을 유지해 보세요.")
+
+    if features["Quality of Sleep"] <= 5:
+        advice.append(
+            "잠들기 전 편안한 루틴을 만들고, 늦은 시간의 카페인과 화면 사용을 줄여 보세요."
+        )
+
+    if features["Physical Activity Level"] < 30:
+        advice.append("무리하지 않는 범위에서 짧은 걷기 등 신체 활동을 조금씩 늘려 보세요.")
+
+    if features["Daily Steps"] < 7000:
+        advice.append("짧은 산책이나 가까운 거리 걷기부터 시작해 하루 걸음 수를 서서히 늘려 보세요.")
+
+    if features["Sleep Disorder"] is not None:
+        advice.append(
+            "수면 장애가 있다고 응답하셨습니다. 규칙적인 수면 습관을 유지하고, "
+            "불편이 계속되면 의료 전문가와 상담해 보세요."
+        )
+
+    if prediction > 6:
+        advice.append("짧은 휴식과 천천히 호흡하는 시간을 일정 중에 마련해 보세요.")
+    elif prediction > 3:
+        advice.append("하루 중 짧은 휴식 시간을 정해 두고, 꾸준히 실천해 보세요.")
+    else:
+        advice.append("현재의 생활 습관 중 도움이 되는 부분을 꾸준히 유지해 보세요.")
+
+    return advice
+
+
 def main():
     """입력을 받아 적절한 저장 모델로 스트레스 지수를 예측합니다."""
     print("개인 스트레스 지수 예측을 시작합니다.")
@@ -168,6 +204,9 @@ def main():
     print(f"\n예측된 개인 스트레스 지수: {prediction:.2f}")
     print(f"스트레스 단계: {classify_stress(prediction)}")
     print("※ 분류 기준은 참고용이며 의학적 진단 기준이 아닙니다.")
+    print("\n맞춤형 생활 습관 개선 조언:")
+    for item in build_lifestyle_advice(features, prediction):
+        print(f"- {item}")
     return 0
 
 
