@@ -14,6 +14,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.base import clone
+from sklearn.cluster import KMeans
 from sklearn.compose import ColumnTransformer
 from sklearn.decomposition import PCA
 from sklearn.ensemble import (
@@ -25,26 +26,21 @@ from sklearn.ensemble import (
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
-from sklearn.model_selection import GridSearchCV, KFold, train_test_split
+from sklearn.model_selection import GridSearchCV, GroupKFold, GroupShuffleSplit
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from sklearn.tree import DecisionTreeRegressor
-from sklearn.cluster import KMeans
 
 
 RANDOM_STATE = 42
 DATA_PATH = Path(__file__).resolve().parent / "Sleep_health_and_lifestyle_dataset.csv"
 MODEL_PATH = Path(__file__).resolve().parent / "stress_model.pkl"
 TARGET_COLUMN = "Stress Level"
-
 NUMERIC_FEATURES = [
     "Age",
     "Sleep Duration",
     "Quality of Sleep",
     "Physical Activity Level",
-    "Systolic BP",
-    "Diastolic BP",
-    "Heart Rate",
     "Daily Steps",
 ]
 CATEGORICAL_FEATURES = [
@@ -54,32 +50,31 @@ CATEGORICAL_FEATURES = [
     "Sleep Disorder",
 ]
 FEATURE_COLUMNS = NUMERIC_FEATURES + CATEGORICAL_FEATURES
+FEATURE_COLUMNS_WITHOUT_OCCUPATION = [
+    column for column in FEATURE_COLUMNS if column != "Occupation"
+]
 
 
 def prepare_dataset(data: pd.DataFrame) -> pd.DataFrame:
-    """불필요한 ID를 제거하고 BMI와 혈압 열을 정리합니다."""
+    """불필요한 식별자와 혈압·심박수 열을 제거하고 BMI 범주를 정리합니다."""
     data = data.copy()
+    data = data.drop(
+        columns=[
+            "Person ID",
+            "Blood Pressure",
+            "Systolic BP",
+            "Diastolic BP",
+            "Heart Rate",
+        ],
+        errors="ignore",
+    )
 
-    # 개인 식별 번호는 예측에 의미가 없으므로 제거합니다.
-    data = data.drop(columns=["Person ID"], errors="ignore")
-
-    # 같은 정상 BMI를 나타내는 두 범주명을 하나로 통합합니다.
     if "BMI Category" in data.columns:
         bmi = data["BMI Category"].astype("string").str.strip()
         data["BMI Category"] = bmi.replace(
             {"Normal Weight": "Normal", "Normal weight": "Normal"}
         )
 
-    # 혈압 문자열(예: 126/83)을 수축기/이완기 혈압 숫자로 분리합니다.
-    if "Blood Pressure" in data.columns:
-        blood_pressure = data["Blood Pressure"].astype("string").str.extract(
-            r"^\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\s*$"
-        )
-        data["Systolic BP"] = pd.to_numeric(blood_pressure[0], errors="coerce")
-        data["Diastolic BP"] = pd.to_numeric(blood_pressure[1], errors="coerce")
-        data = data.drop(columns=["Blood Pressure"])
-
-    # 누락된 목표값은 학습에 사용할 수 없으므로 해당 행만 제외합니다.
     if TARGET_COLUMN in data.columns:
         data[TARGET_COLUMN] = pd.to_numeric(data[TARGET_COLUMN], errors="coerce")
         data = data.dropna(subset=[TARGET_COLUMN])
@@ -87,8 +82,13 @@ def prepare_dataset(data: pd.DataFrame) -> pd.DataFrame:
     return data
 
 
-def make_preprocessor() -> ColumnTransformer:
-    """수치형 결측치/표준화와 범주형 결측치/원-핫 인코딩을 구성합니다."""
+def make_preprocessor(include_occupation: bool) -> ColumnTransformer:
+    """수치형 및 범주형 변수의 기존 결측치 처리와 전처리를 구성합니다."""
+    categorical_features = (
+        CATEGORICAL_FEATURES
+        if include_occupation
+        else [column for column in CATEGORICAL_FEATURES if column != "Occupation"]
+    )
     numeric_pipeline = Pipeline(
         steps=[
             ("imputer", SimpleImputer(strategy="median")),
@@ -105,7 +105,7 @@ def make_preprocessor() -> ColumnTransformer:
     return ColumnTransformer(
         transformers=[
             ("numeric", numeric_pipeline, NUMERIC_FEATURES),
-            ("categorical", categorical_pipeline, CATEGORICAL_FEATURES),
+            ("categorical", categorical_pipeline, categorical_features),
         ],
         remainder="drop",
         verbose_feature_names_out=False,
@@ -113,7 +113,7 @@ def make_preprocessor() -> ColumnTransformer:
 
 
 def make_model_searches(preprocessor: ColumnTransformer) -> dict:
-    """모델별 탐색 범위를 반환합니다."""
+    """기존 다섯 회귀 알고리즘의 GridSearchCV 탐색기를 구성합니다."""
     model_grids = {
         "선형 회귀": (
             LinearRegression(),
@@ -127,7 +127,7 @@ def make_model_searches(preprocessor: ColumnTransformer) -> dict:
             },
         ),
         "랜덤 포레스트": (
-            RandomForestRegressor(random_state=RANDOM_STATE, n_jobs=-1),
+            RandomForestRegressor(random_state=RANDOM_STATE, n_jobs=1),
             {
                 "regressor__n_estimators": [100, 200],
                 "regressor__max_depth": [None, 5, 10],
@@ -166,14 +166,16 @@ def make_model_searches(preprocessor: ColumnTransformer) -> dict:
             estimator=pipeline,
             param_grid=parameter_grid,
             scoring="r2",
-            cv=KFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE),
-            n_jobs=-1,
+            cv=GroupKFold(n_splits=5),
+            n_jobs=4,
             refit=True,
         )
     return searches
 
 
-def evaluate_regression_model(model: Pipeline, features: pd.DataFrame, target):
+def evaluate_regression_model(
+    model: Pipeline, features: pd.DataFrame, target: pd.Series
+) -> dict:
     """평가 데이터에 대한 회귀 지표를 계산합니다."""
     predictions = model.predict(features)
     mse = mean_squared_error(target, predictions)
@@ -185,8 +187,65 @@ def evaluate_regression_model(model: Pipeline, features: pd.DataFrame, target):
     }
 
 
+def train_model_set(
+    model_label: str,
+    features: pd.DataFrame,
+    target: pd.Series,
+    train_groups: np.ndarray,
+    X_test: pd.DataFrame,
+    y_test: pd.Series,
+) -> tuple:
+    """특정 입력 변수 집합에서 다섯 모델을 튜닝하고 최적 모델을 평가합니다."""
+    preprocessor = make_preprocessor(include_occupation="Occupation" in features.columns)
+    searches = make_model_searches(preprocessor)
+    results = []
+
+    print(f"\n[{model_label}] 다섯 알고리즘 학습 및 GridSearchCV 탐색")
+    for model_name, search in searches.items():
+        search.fit(features, target, groups=train_groups)
+        metrics = evaluate_regression_model(search.best_estimator_, X_test, y_test)
+        results.append(
+            {
+                "name": model_name,
+                "search": search,
+                "model": search.best_estimator_,
+                "cv_r2": search.best_score_,
+                "metrics": metrics,
+            }
+        )
+        print(
+            f"{model_name}: 교차 검증 R²={search.best_score_:.4f}, "
+            f"최적 파라미터={search.best_params_}"
+        )
+
+    results.sort(key=lambda result: result["cv_r2"], reverse=True)
+    print(f"\n[{model_label}] 테스트 데이터 알고리즘 비교")
+    print(f"{'모델':<24} {'CV R²':>9} {'R²':>9} {'MAE':>9} {'MSE':>9} {'RMSE':>9}")
+    for result in results:
+        metrics = result["metrics"]
+        print(
+            f"{result['name']:<24} {result['cv_r2']:>9.4f} "
+            f"{metrics['R2']:>9.4f} {metrics['MAE']:>9.4f} "
+            f"{metrics['MSE']:>9.4f} {metrics['RMSE']:>9.4f}"
+        )
+
+    best_result = results[0]
+    metrics = best_result["metrics"]
+    print(
+        f"[{model_label}] 선택 모델: {best_result['name']} | "
+        f"R²={metrics['R2']:.4f}, MAE={metrics['MAE']:.4f}, "
+        f"MSE={metrics['MSE']:.4f}, RMSE={metrics['RMSE']:.4f}"
+    )
+    if metrics["R2"] < 0.80:
+        print(f"알림: [{model_label}] 테스트 R²가 목표인 0.80에 미치지 못했습니다.")
+    else:
+        print(f"[{model_label}] 테스트 R² 목표(0.80 이상)를 달성했습니다.")
+
+    return best_result, results
+
+
 def main() -> None:
-    """데이터를 학습하고 평가한 후 모델과 분석 결과를 저장합니다."""
+    """두 예측 모델을 학습하고 평가 및 보조 분석 결과를 저장합니다."""
     if not DATA_PATH.exists():
         raise FileNotFoundError(f"데이터 파일을 찾을 수 없습니다: {DATA_PATH}")
 
@@ -198,60 +257,57 @@ def main() -> None:
     features = data[FEATURE_COLUMNS].copy()
     target = data[TARGET_COLUMN].astype(float)
 
-    # 목표 점수의 분포를 유지하면서 80%는 학습, 20%는 최종 평가에 사용합니다.
-    X_train, X_test, y_train, y_test = train_test_split(
-        features,
-        target,
+    # 같은 입력값은 한 그룹으로 묶어 학습/평가 데이터 간 중복을 방지합니다.
+    groups = pd.util.hash_pandas_object(features, index=False).to_numpy()
+    splitter = GroupShuffleSplit(
+        n_splits=1,
         test_size=0.2,
         random_state=RANDOM_STATE,
-        stratify=target,
     )
+    train_indices, test_indices = next(
+        splitter.split(features, target, groups=groups)
+    )
+    X_train = features.iloc[train_indices]
+    X_test = features.iloc[test_indices]
+    y_train = target.iloc[train_indices]
+    y_test = target.iloc[test_indices]
+    train_groups = groups[train_indices]
+    test_groups = groups[test_indices]
 
-    preprocessor = make_preprocessor()
-    searches = make_model_searches(preprocessor)
-    fitted_models = {}
-
-    print("모델 학습 및 GridSearchCV 하이퍼파라미터 탐색을 시작합니다.")
-    for model_name, search in searches.items():
-        search.fit(X_train, y_train)
-        fitted_models[model_name] = search.best_estimator_
-        print(
-            f"{model_name}: 교차 검증 R²={search.best_score_:.4f}, "
-            f"최적 파라미터={search.best_params_}"
-        )
-
-    # 테스트 점수는 모델 선택에 쓰지 않고, 선택이 끝난 모델들의 최종 비교에만 씁니다.
-    results = []
-    for model_name, model in fitted_models.items():
-        metrics = evaluate_regression_model(model, X_test, y_test)
-        cv_r2 = searches[model_name].best_score_
-        results.append((model_name, cv_r2, metrics))
-
-    results.sort(key=lambda result: result[1], reverse=True)
-    best_model_name, best_cv_r2, best_metrics = results[0]
-
-    print("\n테스트 데이터 성능 비교 (모델 선택 기준: 학습 데이터 교차 검증 R²)")
-    print(f"{'모델':<24} {'CV R²':>9} {'MAE':>9} {'MSE':>9} {'RMSE':>9} {'테스트 R²':>11}")
-    for model_name, cv_r2, metrics in results:
-        print(
-            f"{model_name:<24} {cv_r2:>9.4f} {metrics['MAE']:>9.4f} "
-            f"{metrics['MSE']:>9.4f} {metrics['RMSE']:>9.4f} "
-            f"{metrics['R2']:>11.4f}"
-        )
-
-    print(f"\n선택된 모델: {best_model_name} (교차 검증 R²={best_cv_r2:.4f})")
+    overlap_count = len(np.intersect1d(train_groups, test_groups))
     print(
-        "선택 모델 테스트 점수: "
-        f"MAE={best_metrics['MAE']:.4f}, MSE={best_metrics['MSE']:.4f}, "
-        f"RMSE={best_metrics['RMSE']:.4f}, R²={best_metrics['R2']:.4f}"
+        f"학습/테스트 분할 중복 입력 검사: "
+        f"{'통과' if overlap_count == 0 else '실패'} (중복 그룹 {overlap_count}개)"
     )
-    if best_metrics["R2"] < 0.80:
-        print("알림: 테스트 R²가 목표인 0.80에 미치지 못했습니다.")
-    else:
-        print("테스트 R² 목표(0.80 이상)를 달성했습니다.")
+    if overlap_count:
+        raise RuntimeError("학습 데이터와 테스트 데이터 사이에 중복 입력이 있습니다.")
 
-    # 이하의 비지도 학습은 데이터 누수를 막기 위해 학습 데이터만으로 적합합니다.
-    best_pipeline = fitted_models[best_model_name]
+    with_occupation, with_occupation_results = train_model_set(
+        "직업 포함 모델",
+        X_train,
+        y_train,
+        train_groups,
+        X_test,
+        y_test,
+    )
+    without_occupation, without_occupation_results = train_model_set(
+        "직업 제외 모델",
+        X_train[FEATURE_COLUMNS_WITHOUT_OCCUPATION],
+        y_train,
+        train_groups,
+        X_test[FEATURE_COLUMNS_WITHOUT_OCCUPATION],
+        y_test,
+    )
+
+    absent_occupations = {"Student", "Other"} - set(data["Occupation"].dropna())
+    if absent_occupations:
+        print(
+            "안내: 학생 또는 기타 직업군은 학습 데이터에 없어 "
+            "직업 변수를 제외한 모델을 사용합니다."
+        )
+
+    # 비지도 분석은 직업 포함 모델의 학습 데이터 전처리 결과로 유지합니다.
+    best_pipeline = with_occupation["model"]
     fitted_preprocessor = best_pipeline.named_steps["preprocessor"]
     X_train_transformed = fitted_preprocessor.transform(X_train)
     X_test_transformed = fitted_preprocessor.transform(X_test)
@@ -261,7 +317,6 @@ def main() -> None:
     print("\nKMeans 생활 습관 유형 분포 (학습 데이터)")
     print(pd.Series(train_clusters).value_counts().sort_index().to_string())
 
-    # PCA는 설명 분산 95%를 유지하도록 차원 수를 자동으로 결정합니다.
     pca = PCA(n_components=0.95, random_state=RANDOM_STATE)
     pca.fit(X_train_transformed)
     print(
@@ -282,7 +337,6 @@ def main() -> None:
         f"{anomaly_count}개를 이상치로 탐지했습니다."
     )
 
-    # 직업별 평균은 학습 데이터에서 계산하여 평가 데이터 정보를 섞지 않습니다.
     occupation_means = (
         data.loc[X_train.index]
         .groupby("Occupation", dropna=False)[TARGET_COLUMN]
@@ -292,13 +346,49 @@ def main() -> None:
     print("\n직업별 평균 스트레스 수준 (학습 데이터)")
     print(occupation_means.to_string())
 
-    # 모델 파이프라인 안에 결측치 처리, 표준화, 원-핫 인코딩이 함께 저장됩니다.
+    models = {
+        "with_occupation": {
+            "model": with_occupation["model"],
+            "feature_columns": FEATURE_COLUMNS,
+            "best_model_name": with_occupation["name"],
+            "cross_validation_r2": with_occupation["cv_r2"],
+            "test_metrics": with_occupation["metrics"],
+        },
+        "without_occupation": {
+            "model": without_occupation["model"],
+            "feature_columns": FEATURE_COLUMNS_WITHOUT_OCCUPATION,
+            "best_model_name": without_occupation["name"],
+            "cross_validation_r2": without_occupation["cv_r2"],
+            "test_metrics": without_occupation["metrics"],
+        },
+    }
     artifact = {
-        "model": best_pipeline,
+        "models": models,
+        "model": with_occupation["model"],
         "preprocessing_pipeline": fitted_preprocessor,
-        "best_model_name": best_model_name,
-        "cross_validation_r2": best_cv_r2,
-        "test_metrics": best_metrics,
+        "best_model_name": with_occupation["name"],
+        "cross_validation_r2": with_occupation["cv_r2"],
+        "test_metrics": with_occupation["metrics"],
+        "model_comparison": {
+            "with_occupation": [
+                {
+                    "name": result["name"],
+                    "cross_validation_r2": result["cv_r2"],
+                    "test_metrics": result["metrics"],
+                    "best_params": result["search"].best_params_,
+                }
+                for result in with_occupation_results
+            ],
+            "without_occupation": [
+                {
+                    "name": result["name"],
+                    "cross_validation_r2": result["cv_r2"],
+                    "test_metrics": result["metrics"],
+                    "best_params": result["search"].best_params_,
+                }
+                for result in without_occupation_results
+            ],
+        },
         "job_stress_means": occupation_means.to_dict(),
         "kmeans": kmeans,
         "pca": pca,
@@ -307,6 +397,7 @@ def main() -> None:
         "target_column": TARGET_COLUMN,
         "bmi_mapping": {"Normal Weight": "Normal"},
         "anomaly_label_meaning": {-1: "이상치", 1: "정상"},
+        "split_overlap_groups": overlap_count,
     }
     joblib.dump(artifact, MODEL_PATH)
     print(f"\n모델과 전처리 파이프라인을 저장했습니다: {MODEL_PATH}")
