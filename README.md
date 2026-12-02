@@ -7,7 +7,7 @@ MindCare Predictor – 스트레스 지수 예측 프로그램
 데이터셋: Sleep Health and Lifestyle Dataset
 출처: Kaggle
 제작자: Laksika Tharmalingam
-린크: https://www.kaggle.com/datasets/uom190346a/sleep-health-and-lifestyle-dataset
+링크: https://www.kaggle.com/datasets/uom190346a/sleep-health-and-lifestyle-dataset
 데이터 수: 374개
 주요 변수: 나이, 성별, 직업, 수면 시간, 수면의 질, 신체 활동량, BMI, 혈압, 심박수, 하루 걸음 수, 수면 장애
 예측 대상: Stress Level(스트레스 지수)
